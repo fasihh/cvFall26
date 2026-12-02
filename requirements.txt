@@ -1,0 +1,13 @@
+ipykernel==7.4.0
+numpy==2.5.2
+pandas==3.0.5
+matplotlib==3.11.1
+pillow==12.3.0
+opencv-python==5.0.0.93
+scikit-image==0.26.0
+pywavelets==1.10.0
+torch==2.15.0
+torchvision==0.29.2
+ultralytics==8.4.218
+open3d==0.20.0
+pycolmap==4.2.1
