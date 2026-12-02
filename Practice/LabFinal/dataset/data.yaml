@@ -1,0 +1,7 @@
+path: /home/fasih/Desktop/code/sem-repos/cvFall26/Practice/LabFinal/dataset
+train: images/train
+val: images/val
+names:
+  0: RBC
+  1: WBC
+  2: Platelets
