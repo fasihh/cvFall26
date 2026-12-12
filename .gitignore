@@ -12,3 +12,5 @@ data/
 *.pth
 *.log
 *.pt
+
+__pycache__/
