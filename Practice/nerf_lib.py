@@ -1,11 +1,3 @@
-"""NeRF from phone photos: COLMAP structure-from-motion -> NeRF training -> novel-view video.
-
-Model and rendering code are taken from nerf.ipynb, with these fixes:
-  * PositionalEncoder now keeps the raw input, so its outputs are 63/27 dims as the MLP expects.
-  * get_rays negates the y term (image rows go down, but the camera's y axis points up).
-  * sample_stratified works on flat (N, 3) ray batches (it used shape[:2] before).
-  * The fine-sample positions are detached, and get_rays accepts full COLMAP intrinsics.
-"""
 from __future__ import annotations
 
 import shutil
@@ -22,9 +14,6 @@ import torch.nn.functional as F
 from PIL import Image
 
 
-# =============================================================================
-# Model
-# =============================================================================
 class PositionalEncoder(nn.Module):
     def __init__(self, frq: int, include_input: bool = True):
         super().__init__()
@@ -74,12 +63,7 @@ class MLP(nn.Module):
         return rgb, density
 
 
-
-# =============================================================================
-# Rays, sampling, volume rendering
-# =============================================================================
 def get_rays(H: int, W: int, K, c2w: torch.Tensor):
-    # K = focal (float, principal point at the image centre) or (fx, fy, cx, cy) from COLMAP
     fx, fy, cx, cy = (K, K, W * 0.5, H * 0.5) if isinstance(K, (int, float)) else K
     device = c2w.device
     u, v = torch.meshgrid(
@@ -88,7 +72,6 @@ def get_rays(H: int, W: int, K, c2w: torch.Tensor):
         indexing="xy"
     )
 
-    # FIX: image v grows downward but camera y points up (OpenGL/NeRF convention) -> negate the y term
     dirs = torch.stack([(u - cx) / fx, -(v - cy) / fy, -torch.ones_like(u)], dim=-1)
 
     rays_d = (c2w[:3, :3] @ dirs[..., None]).squeeze(-1)
@@ -99,10 +82,10 @@ def get_rays(H: int, W: int, K, c2w: torch.Tensor):
 
 
 def sample_stratified(rays_o: torch.Tensor, rays_d: torch.Tensor, near: float, far: float, n_samples: int, perturb: bool = True):
-    n_rays = rays_o.shape[:-1]  # FIX: was shape[:2], which is (N, 3) for a flat batch of rays
+    n_rays = rays_o.shape[:-1]
     t_vals = torch.linspace(near, far, steps=n_samples, device=rays_o.device).expand(*n_rays, n_samples)
 
-    if perturb:  # jitter while training; deterministic samples when rendering
+    if perturb:
         mids = 0.5 * (t_vals[..., 1:] + t_vals[..., :-1])
         upper = torch.cat([mids, t_vals[..., -1:]], dim=-1)
         lower = torch.cat([t_vals[..., :1], mids], dim=-1)
@@ -135,15 +118,12 @@ def sample_pdf(bins: torch.Tensor, weights: torch.Tensor, n_samples: int):
 
 
 def volume_render(rgb: torch.Tensor, sigma: torch.Tensor, t_vals: torch.Tensor, rays_d: torch.Tensor):
-    # Distance delta_i between adjacent samples
     dists = t_vals[..., 1:] - t_vals[..., :-1]
     dists = torch.cat([dists, torch.tensor([1e10], device=dists.device).expand(dists[..., :1].shape)], dim=-1)
     dists = dists * torch.norm(rays_d[..., None, :], dim=-1)
 
-    # Opacity alpha_i = 1 - exp(-sigma_i * delta_i)
     alpha = 1.0 - torch.exp(-sigma.squeeze(-1) * dists)
 
-    # Transmittance T_i = prod_{j < i} (1 - alpha_j)
     transmittance = torch.cumprod(
         torch.cat([torch.ones((alpha.shape[0], 1), device=alpha.device), 1.0 - alpha + 1e-10], dim=-1),
         dim=-1
@@ -151,15 +131,10 @@ def volume_render(rgb: torch.Tensor, sigma: torch.Tensor, t_vals: torch.Tensor, 
 
     weights = transmittance * alpha
     rgb_map = torch.sum(weights[..., None] * rgb, dim=-2)
-    depth_map = torch.sum(weights * t_vals, dim=-1)  # expected ray depth, used for the depth video
+    depth_map = torch.sum(weights * t_vals, dim=-1)
     return rgb_map, weights, depth_map
 
-
-# =============================================================================
-# COLMAP: structure-from-motion on the raw photos
-# =============================================================================
 def prepare_images(src_dir: Path, dst_dir: Path, max_side: int = 800):
-    """Copy the photos at reduced size (SfM doesn't need full resolution and runs faster this way)."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     for f in sorted(Path(src_dir).iterdir()):
         if f.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
@@ -170,10 +145,6 @@ def prepare_images(src_dir: Path, dst_dir: Path, max_side: int = 800):
 
 
 def run_colmap(src_dir, work_dir, max_side: int = 800, force: bool = False):
-    """Feature extraction -> exhaustive matching -> incremental SfM -> undistortion.
-
-    Returns the undistorted reconstruction directory (PINHOLE camera) and its image directory.
-    """
     src_dir, work_dir = Path(src_dir), Path(work_dir)
     out_sparse, out_images = work_dir / "undistorted" / "sparse", work_dir / "undistorted" / "images"
     if out_sparse.exists() and not force:
@@ -186,29 +157,21 @@ def run_colmap(src_dir, work_dir, max_side: int = 800, force: bool = False):
     prepare_images(src_dir, img_dir, max_side)
     sparse_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1) SIFT features; all photos come from one phone camera, so share one set of intrinsics
-    pycolmap.extract_features(db_path, img_dir, camera_mode=pycolmap.CameraMode.SINGLE,
-                              reader_options=pycolmap.ImageReaderOptions(camera_model="SIMPLE_RADIAL"))
-    # 2) Match every pair of images (cheap for a few dozen photos)
+    pycolmap.extract_features(db_path, img_dir, camera_mode=pycolmap.CameraMode.SINGLE, reader_options=pycolmap.ImageReaderOptions(camera_model="SIMPLE_RADIAL"))
     pycolmap.match_exhaustive(db_path)
-    # 3) Incremental mapping: camera poses + sparse 3D points
     recs = pycolmap.incremental_mapping(db_path, img_dir, sparse_dir)
     best_id = max(recs, key=lambda k: recs[k].num_reg_images())
     rec = recs[best_id]
     n_imgs = len(list(img_dir.iterdir()))
     print(f"registered {rec.num_reg_images()}/{n_imgs} images, {rec.num_points3D()} points, "
           f"mean reprojection error {rec.compute_mean_reprojection_error():.3f}px")
-    # 4) Remove lens distortion so the NeRF can use a plain pinhole camera
     pycolmap.undistort_images(work_dir / "undistorted", sparse_dir / str(best_id), img_dir)
     return out_sparse, out_images
 
 
-# =============================================================================
-# COLMAP -> NeRF scene (poses, intrinsics, normalization, bounds)
-# =============================================================================
 def load_colmap_scene(rec_dir, img_dir, downscale=4):
     rec = pycolmap.Reconstruction(rec_dir)
-    cam = next(iter(rec.cameras.values()))           # undistorted -> PINHOLE (fx, fy, cx, cy)
+    cam = next(iter(rec.cameras.values()))
     fx, fy, cx, cy = cam.params
     W, H = cam.width // downscale, cam.height // downscale
     sx, sy = W / cam.width, H / cam.height
@@ -217,9 +180,9 @@ def load_colmap_scene(rec_dir, img_dir, downscale=4):
     names, c2ws, imgs = [], [], []
     for img in sorted(rec.images.values(), key=lambda im: im.name):
         w2c = np.eye(4)
-        w2c[:3] = img.cam_from_world().matrix()      # OpenCV convention: x right, y down, z forward
+        w2c[:3] = img.cam_from_world().matrix()
         c2w = np.linalg.inv(w2c)
-        c2w[:3, 1:3] *= -1                           # -> OpenGL/NeRF: y up, z backward
+        c2w[:3, 1:3] *= -1
         c2ws.append(c2w)
         names.append(img.name)
         im = Image.open(Path(img_dir) / img.name).convert("RGB").resize((W, H), Image.LANCZOS) # type: ignore
@@ -227,18 +190,15 @@ def load_colmap_scene(rec_dir, img_dir, downscale=4):
     c2ws = np.stack(c2ws)
     pts = np.stack([p.xyz for p in rec.points3D.values()])
 
-    # Center the scene on the point every camera looks at (least-squares ray intersection)
     A, b = np.zeros((3, 3)), np.zeros(3)
     for c in c2ws:
         d = -c[:3, 2]; P = np.eye(3) - np.outer(d, d)
         A += P; b += P @ c[:3, 3]
     center = np.linalg.solve(A, b)
-    # Scale so cameras sit at mean distance ~ 4 from the center (similar to the Blender scenes the notebook assumed)
     scale = 4.0 / np.linalg.norm(c2ws[:, :3, 3] - center, axis=-1).mean()
     c2ws[:, :3, 3] = (c2ws[:, :3, 3] - center) * scale
     pts = (pts - center) * scale
 
-    # near/far from the depth of the sparse points in each camera
     depths = []
     for c in c2ws:
         z = (pts - c[:3, 3]) @ -c[:3, 2]
@@ -246,7 +206,6 @@ def load_colmap_scene(rec_dir, img_dir, downscale=4):
     depths = np.concatenate(depths)
     near, far = 0.8 * np.percentile(depths, 0.5), 1.2 * np.percentile(depths, 99.5)
 
-    # Scene "up" = normal of the dominant plane (the bed) through the sparse points, pointing toward the cameras
     r = np.linalg.norm(pts, axis=-1)
     core = pts[r < np.percentile(r, 90)]
     up = np.linalg.svd(core - core.mean(0), full_matrices=False)[2][-1]
@@ -256,16 +215,13 @@ def load_colmap_scene(rec_dir, img_dir, downscale=4):
                 near=float(near), far=float(far), up=up, names=names, points=pts)
 
 
-# =============================================================================
-# NeRF: coarse + fine networks, training, rendering
-# =============================================================================
 class NeRF:
     def __init__(self, near: float, far: float, n_coarse: int = 48, n_fine: int = 48,
                  hidden_dim: int = 128, lr: float = 5e-4, device=None):
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.near, self.far, self.n_coarse, self.n_fine = near, far, n_coarse, n_fine
-        self.pos_enc = PositionalEncoder(10)  # 3 + 3*2*10 = 63 dims
-        self.dir_enc = PositionalEncoder(4)   # 3 + 3*2*4  = 27 dims
+        self.pos_enc = PositionalEncoder(10)
+        self.dir_enc = PositionalEncoder(4)
         self.coarse_net = MLP(pos_dim=63, dir_dim=27, hidden_dim=hidden_dim).to(self.device)
         self.fine_net = MLP(pos_dim=63, dir_dim=27, hidden_dim=hidden_dim).to(self.device)
         self.optimizer = torch.optim.Adam(
@@ -274,13 +230,11 @@ class NeRF:
         self.history: List[dict] = []
 
     def forward(self, rays_o, rays_d, perturb: bool = True):
-        # Coarse pass
         pts_c, t_vals_c = sample_stratified(rays_o, rays_d, self.near, self.far, self.n_coarse, perturb)
         dirs_c = rays_d[:, None, :].expand_as(pts_c)
         rgb_c, sigma_c = self.coarse_net(self.pos_enc(pts_c), self.dir_enc(dirs_c))
         rgb_map_c, weights_c, _ = volume_render(rgb_c, sigma_c, t_vals_c, rays_d)
 
-        # Fine pass: extra samples where the coarse network found density
         t_vals_mid = 0.5 * (t_vals_c[..., 1:] + t_vals_c[..., :-1])
         t_vals_f = sample_pdf(t_vals_mid, weights_c[..., 1:-1], self.n_fine).detach()
         t_vals_all, _ = torch.sort(torch.cat([t_vals_c, t_vals_f], dim=-1), dim=-1)
@@ -346,7 +300,6 @@ def build_rays(scene: dict, ids, device):
 
 def train_nerf(model: NeRF, scene: dict, n_iters: int, ckpt_path, val_idx: int, batch_size: int = 512,
                log_every: int = 250, eval_every: int = 1000, lr_final: float = 5e-5):
-    """Train on random rays from every view except val_idx. Resumes from model.iter and writes a checkpoint at every eval."""
     train_ids = [i for i in range(len(scene["images"])) if i != val_idx]
     rays_o, rays_d, rgbs = build_rays(scene, train_ids, model.device)
     val_c2w, val_img = scene["c2ws"][val_idx], scene["images"][val_idx]
@@ -356,7 +309,7 @@ def train_nerf(model: NeRF, scene: dict, n_iters: int, ckpt_path, val_idx: int, 
     lr0 = model.optimizer.param_groups[0]["lr"] if model.iter == 0 else 5e-4
     t0, it0 = time.time(), model.iter
     while model.iter < n_iters:
-        for g in model.optimizer.param_groups:  # exponential decay lr0 -> lr_final
+        for g in model.optimizer.param_groups:
             g["lr"] = lr0 * (lr_final / lr0) ** (model.iter / n_iters)
         idx = torch.randint(0, rays_o.shape[0], (batch_size,), device=model.device)
         loss, mse_f = model.train_step(rays_o[idx], rays_d[idx], rgbs[idx])
@@ -378,11 +331,7 @@ def train_nerf(model: NeRF, scene: dict, n_iters: int, ckpt_path, val_idx: int, 
     return model
 
 
-# =============================================================================
-# Novel camera paths + video
-# =============================================================================
 def look_at(eye, target, up):
-    """OpenGL-style camera-to-world matrix: camera looks down its -z axis toward target."""
     z = eye - target; z /= np.linalg.norm(z)
     x = np.cross(up, z); x /= np.linalg.norm(x)
     y = np.cross(z, x)
@@ -392,9 +341,6 @@ def look_at(eye, target, up):
 
 
 def orbit_path(meta: dict, n_frames: int = 120, radius_scale: float = 1.0, height_wobble: float = 0.25):
-    """A path through new viewpoints, built around the input cameras. If the photos cover the full
-    360 degrees it is a full orbit; otherwise it sweeps back and forth across the covered arc,
-    with a gentle up/down motion so most frames are views no photo was taken from."""
     up = np.asarray(meta["up"], dtype=np.float64)
     cams = meta["c2ws"][:, :3, 3].astype(np.float64)
     a = np.cross(up, [1.0, 0, 0] if abs(up[0]) < 0.9 else [0, 1.0, 0]); a /= np.linalg.norm(a)
@@ -406,11 +352,11 @@ def orbit_path(meta: dict, n_frames: int = 120, radius_scale: float = 1.0, heigh
     az = np.sort(np.arctan2(horiz @ b, horiz @ a))
 
     gaps = np.diff(np.concatenate([az, az[:1] + 2 * np.pi]))
-    if gaps.max() < np.pi / 2:  # type: ignore # cameras all the way around -> full circle
+    if gaps.max() < np.pi / 2:
         thetas = az[0] + np.linspace(0, 2 * np.pi, n_frames, endpoint=False)
-    else:  # sweep across the covered arc and back
+    else:
         start = az[(np.argmax(gaps) + 1) % len(az)]
-        span = gaps.sum() - gaps.max() # type: ignore
+        span = gaps.sum() - gaps.max()
         s = 0.5 - 0.5 * np.cos(np.linspace(0, 2 * np.pi, n_frames, endpoint=False))
         thetas = start + 0.05 * span + 0.9 * span * s
 
@@ -428,7 +374,6 @@ def colorize_depth(depth, near, far):
 
 
 def render_path(model: NeRF, meta: dict, c2ws, scale: float = 1.0, verbose: bool = True):
-    """Render RGB and depth for each pose. scale > 1 renders at higher resolution than training."""
     H, W = int(meta["H"] * scale), int(meta["W"] * scale)
     K = tuple(k * scale for k in meta["K"])
     rgbs, depths, t0 = [], [], time.time()
@@ -441,12 +386,11 @@ def render_path(model: NeRF, meta: dict, c2ws, scale: float = 1.0, verbose: bool
 
 
 def write_video(frames, path, fps: int = 24, upscale: int = 1):
-    """frames: (N, H, W, 3) floats in [0, 1]. Encodes H.264 mp4 with ffmpeg."""
     frames = (np.clip(frames, 0, 1) * 255).astype(np.uint8)
     if upscale > 1:
         frames = frames.repeat(upscale, axis=1).repeat(upscale, axis=2)
     n, h, w, _ = frames.shape
-    h2, w2 = h - h % 2, w - w % 2  # yuv420p needs even sizes
+    h2, w2 = h - h % 2, w - w % 2
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w2}x{h2}",
            "-r", str(fps), "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", str(path)]
     subprocess.run(cmd, input=np.ascontiguousarray(frames[:, :h2, :w2]).tobytes(), check=True)
